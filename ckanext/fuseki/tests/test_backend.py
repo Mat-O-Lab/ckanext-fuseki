@@ -1,5 +1,6 @@
 from unittest import mock
 
+import requests as requests_lib
 import rdflib
 from ckan.plugins import toolkit
 
@@ -13,6 +14,33 @@ def _configure(monkeypatch):
         "ckanext.fuseki.password": "secret",
     }.items():
         monkeypatch.setitem(backend.config, key, value)
+
+
+def test_graph_delete_sends_delete_to_correct_url(monkeypatch):
+    """graph_delete must DELETE $/datasets/<id> with the configured credentials."""
+    _configure(monkeypatch)
+    response = mock.Mock()
+    with mock.patch.object(backend.requests, "delete", return_value=response) as delete_call:
+        result = backend.graph_delete("my-dataset")
+
+    args, kwargs = delete_call.call_args
+    assert args[0] == "http://fuseki:3030/$/datasets/my-dataset"
+    assert kwargs["auth"] == ("admin", "secret")
+    response.raise_for_status.assert_called_once()
+    assert result == {"resource_id": "my-dataset"}
+
+
+def test_graph_delete_tolerates_http_error(monkeypatch):
+    """If Fuseki returns an error (e.g. 404 on a newer instance), graph_delete
+    must not raise — the caller should not care whether the dataset was already
+    absent."""
+    _configure(monkeypatch)
+    response = mock.Mock()
+    response.raise_for_status.side_effect = requests_lib.HTTPError("404 Not Found")
+    with mock.patch.object(backend.requests, "delete", return_value=response):
+        result = backend.graph_delete("missing-dataset")
+
+    assert result == {"resource_id": "missing-dataset"}
 
 
 def test_graph_create_posts_assembly_as_raw_turtle_body(monkeypatch):

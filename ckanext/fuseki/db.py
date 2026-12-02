@@ -365,6 +365,32 @@ def mark_job_as_errored(job_id, error_object):
     _update_job(job_id, update_dict)
 
 
+def delete_job(job_id):
+    """Delete a job and its associated metadata and logs (cascade)."""
+    if not job_id or not ENGINE:
+        return
+    with ENGINE.begin() as conn:
+        conn.execute(JOBS_TABLE.delete().where(JOBS_TABLE.c.job_id == six.text_type(job_id)))
+
+
+def add_log_entry(job_id, level, message, module="action", func_name="", lineno=0):
+    """Insert a single log row for a job (for synchronous operations)."""
+    if not job_id or not ENGINE:
+        return
+    with ENGINE.begin() as conn:
+        conn.execute(
+            LOGS_TABLE.insert().values(
+                job_id=six.text_type(job_id),
+                timestamp=datetime.datetime.utcnow(),
+                level=level,
+                message=message,
+                module=module,
+                funcName=func_name,
+                lineno=lineno,
+            )
+        )
+
+
 def mark_job_as_failed_to_post_result(job_id):
     """Mark a job as 'failed to post result'.
 

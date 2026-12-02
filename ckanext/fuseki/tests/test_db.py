@@ -60,3 +60,31 @@ def test_invalid_error_object_rejected(job_db):
     db.add_pending_job("job-3", "fuseki")
     with pytest.raises(db.InvalidErrorObjectError):
         db.mark_job_as_errored("job-3", {"no_message": 1})
+
+
+def test_delete_job_removes_job_and_logs(job_db):
+    db.add_pending_job("job-del", "fuseki")
+    db.add_log_entry("job-del", "INFO", "something happened")
+    assert db.get_job("job-del") is not None
+
+    db.delete_job("job-del")
+
+    assert db.get_job("job-del") is None
+
+
+def test_add_log_entry_is_retrievable(job_db):
+    db.add_pending_job("job-log", "fuseki")
+    db.add_log_entry("job-log", "INFO", "dataset deleted")
+    db.add_log_entry("job-log", "WARNING", "nothing found")
+    db.mark_job_as_completed("job-log")
+
+    job = db.get_job("job-log")
+    levels = [entry["level"] for entry in job["logs"]]
+    messages = [entry["message"] for entry in job["logs"]]
+    assert levels == ["INFO", "WARNING"]
+    assert "dataset deleted" in messages
+    assert "nothing found" in messages
+
+
+def test_delete_job_noop_on_missing(job_db):
+    db.delete_job("does-not-exist")  # must not raise

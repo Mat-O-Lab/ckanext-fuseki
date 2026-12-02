@@ -61,29 +61,50 @@ def fuseki_delete(context: Context, data_dict: dict[str, Any]) -> dict[str, Any]
     Returns:
         _type_: Resource Id the fuseki graph is delete for if succesfull, or empty dict if not.
     """
+    import uuid as _uuid
+
     toolkit.check_access("fuseki_delete", context, data_dict)
     graph_id = toolkit.get_or_bust(data_dict, "id")
     res_exists = backend.resource_exists(graph_id)
     model = toolkit.get_or_bust(context, "model")
     dataset = model.Package.get(graph_id)
-    log.debug("trying to delete graph {} mirrowing {}".format(graph_id, dataset))
+    log.debug("trying to delete graph {} mirroring {}".format(graph_id, dataset))
 
-    if res_exists:
-        result = backend.graph_delete(graph_id)
+    # Find the existing task (to reuse its row id and clean up old job logs)
+    existing_task = None
+    try:
         existing_task = toolkit.get_action("task_status_show")(
             {}, {"entity_id": graph_id, "task_type": "fuseki", "key": "fuseki"}
         )
-        log.debug(result)
-        # delete SPARQL link
-        link = resource_search(dataset.id, SPARQL_RES_NAME)
-        log.debug("trying to delete link {}".format(link["id"]))
+    except toolkit.ObjectNotFound:
+        pass
 
+    db.init()
+
+    # Clean up old job logs
+    if existing_task:
+        old_job_id = json.loads(existing_task.get("value") or "{}").get("job_id")
+        if old_job_id:
+            db.delete_job(old_job_id)
+
+    # Delete from Fuseki and record outcome in a synthetic job entry
+    new_job_id = str(_uuid.uuid4())
+    db.add_pending_job(new_job_id, "fuseki", metadata={"pkg_id": graph_id})
+
+    if res_exists:
+        result = backend.graph_delete(graph_id)
+        log.debug(result)
+        db.add_log_entry(new_job_id, "INFO",
+                         "Fuseki dataset {} deleted successfully.".format(graph_id),
+                         func_name="fuseki_delete")
+        db.mark_job_as_completed(new_job_id)
+        new_state = "complete"
+
+        # Delete SPARQL link resource
+        link = resource_search(dataset.id, SPARQL_RES_NAME)
         if link:
+            log.debug("deleting SPARQL link {}".format(link["id"]))
             toolkit.get_action("resource_delete")(context, {"id": link["id"]})
-        if existing_task:
-            toolkit.get_action("task_status_delete")(
-                context, {"id": existing_task["id"]}
-            )
     else:
         if dataset.extras.get("jena_active") is True:
             log.debug(
@@ -91,11 +112,31 @@ def fuseki_delete(context: Context, data_dict: dict[str, Any]) -> dict[str, Any]
                     dataset.id
                 )
             )
+        db.add_log_entry(new_job_id, "WARNING",
+                         "Dataset {} was not found in Fuseki — nothing to delete.".format(graph_id),
+                         func_name="fuseki_delete")
+        db.mark_job_as_completed(new_job_id)
+        new_state = "complete"
         result = {}
 
-    if not data_dict.get("filters") and dataset.extras.get("jena_active") is True:
-        log.debug("Setting jena_active=False on resource {0}".format(dataset.id))
-        # set_jena_active_flag(model, data_dict, False)
+    # Update task_status to reference the deletion job (keep the row visible in status view)
+    delete_task = {
+        "entity_id": graph_id,
+        "entity_type": "package",
+        "task_type": "fuseki",
+        "key": "fuseki",
+        "value": json.dumps({"job_id": new_job_id}),
+        "state": new_state,
+        "last_updated": str(datetime.datetime.utcnow()),
+        "error": "{}",
+        "detail": "",
+    }
+    if existing_task:
+        delete_task["id"] = existing_task["id"]
+    toolkit.get_action("task_status_update")(
+        {"session": model.meta.create_local_session(), "ignore_auth": True},
+        delete_task,
+    )
 
     return result
 
@@ -212,6 +253,7 @@ def enqueue_update(
         "error": "{}",
         "detail": "",
     }
+    old_job_id = None
     try:
         existing_task = toolkit.get_action("task_status_show")(
             {}, {"entity_id": dataset_id, "task_type": "fuseki", "key": "fuseki"}
@@ -234,6 +276,7 @@ def enqueue_update(
                 )
                 return False
 
+        old_job_id = json.loads(existing_task.get("value") or "{}").get("job_id")
         task["id"] = existing_task["id"]
     except toolkit.ObjectNotFound:
         pass
@@ -243,6 +286,10 @@ def enqueue_update(
     )
     # initioalize database for additional job data
     db.init()
+
+    # Remove old job logs before starting a fresh run
+    if old_job_id:
+        db.delete_job(old_job_id)
 
     # add this dataset to the queue
     job = toolkit.enqueue_job(
